@@ -1,0 +1,78 @@
+server:
+  port: 8081
+
+max-concurrent-requests: 200
+
+spring:
+  application:
+    name: shopping-service
+  threads:
+    virtual:
+      enabled: true
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 500ms
+  http:
+    client:
+      connect-timeout: 500ms
+      read-timeout: 1s       # a search that takes longer is no use to the customer
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, prometheus, circuitbreakers
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  tracing:
+    sampling:
+      probability: ${TRACE_SAMPLING:1.0}
+  otlp:
+    tracing:
+      endpoint: ${OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+      export:
+        enabled: ${TRACE_EXPORT:false}
+
+shopping:
+  gds-url: ${GDS_URL:http://localhost:8090}
+  offer-lifetime: 15m
+  cache:
+    enabled: ${CACHE_ENABLED:true}    # turned off only to measure the difference it makes
+    fresh-for: 60s                    # served without asking the GDS
+    usable-for: 10m                   # served only when the GDS cannot answer
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      gds:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 800ms
+        slow-call-rate-threshold: 80
+        wait-duration-in-open-state: 10s
+        automatic-transition-from-open-to-half-open-enabled: true
+        permitted-number-of-calls-in-half-open-state: 3
+        ignore-exceptions:            # not the fault of the GDS: a bad question, or this service being busy
+          - org.springframework.web.client.HttpClientErrorException
+          - io.github.resilience4j.bulkhead.BulkheadFullException
+  retry:
+    instances:
+      gds:
+        max-attempts: 2
+        wait-duration: 100ms
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException
+          - io.github.resilience4j.bulkhead.BulkheadFullException
+  bulkhead:
+    instances:
+      gds:
+        max-concurrent-calls: 100
+        max-wait-duration: 200ms

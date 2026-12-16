@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      # verify also runs the Testcontainers tests; GitHub's runners have Docker
+      - run: mvn -B verify
+      # The load tests need a running stack, so here they are only compiled
+      - run: mvn -B -f perf-tests/pom.xml test-compile

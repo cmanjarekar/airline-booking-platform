@@ -1,0 +1,139 @@
+name: airline
+
+# Demo passwords only. Every port is bound to this computer, not to the network.
+
+x-service: &service
+  mem_limit: 768m
+
+x-tracing: &tracing
+  TRACE_EXPORT: "true"
+  TRACE_SAMPLING: ${TRACE_SAMPLING:-1.0}      # 1.0 traces everything; the load tests use 0.01
+  OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+
+services:
+  gds-stub:
+    <<: *service
+    build:
+      context: .
+      dockerfile: infra/service.Dockerfile
+      args: { MODULE: gds-stub }
+    environment:
+      <<: *tracing
+    ports: ["127.0.0.1:8090:8090"]
+
+  shopping-service:
+    <<: *service
+    build:
+      context: .
+      dockerfile: infra/service.Dockerfile
+      args: { MODULE: shopping-service }
+    environment:
+      <<: *tracing
+      GDS_URL: http://gds-stub:8090
+      REDIS_URL: redis://redis:6379
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+    ports: ["127.0.0.1:8081:8081"]
+    depends_on:
+      redis: { condition: service_healthy }
+
+  order-service:
+    <<: *service
+    build:
+      context: .
+      dockerfile: infra/service.Dockerfile
+      args: { MODULE: order-service }
+    environment:
+      <<: *tracing
+      GDS_URL: http://gds-stub:8090
+      SHOPPING_URL: http://shopping-service:8081
+      DB_URL: jdbc:postgresql://postgres:5432/orders
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+
+  payment-service:
+    <<: *service
+    build:
+      context: .
+      dockerfile: infra/service.Dockerfile
+      args: { MODULE: payment-service }
+    environment:
+      <<: *tracing
+      DB_URL: jdbc:postgresql://postgres:5432/payments
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+
+  redis:
+    image: redis:7-alpine
+    # A cache and short-lived offers: nothing here needs to survive a restart
+    command: redis-server --save "" --maxmemory 512mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./infra/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      # -h forces TCP: the temporary server that runs the init script listens on a socket only
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:29092,HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports: ["127.0.0.1:9092:9092"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes: ["./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/airline.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/etc/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    mem_limit: 1g
+    ports: ["127.0.0.1:16686:16686"]
+
+volumes:
+  postgres-data:
